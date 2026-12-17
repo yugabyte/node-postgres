@@ -127,6 +127,10 @@ class Client extends EventEmitter {
   static controlClient = undefined
   // Control Connection host
   static controlClientHost = ""
+  // Client-side cap on how long getServersInfo() waits for the control node's
+  // yb_servers() reply before destroying the connection and rebuilding. See
+  // DB-27713 and the comment on getServersInfo().
+  static controlQueryTimeoutMillis = 10000
   static lastTimeMetaDataFetched = new Date().getTime() / 1000
   // Map of host -> connectionCount
   static connectionMap = new Map()
@@ -592,11 +596,40 @@ class Client extends EventEmitter {
 
   async getServersInfo() {
     logger.silly("Refreshing server info")
-    const queryYbServers = (client) =>
-      client.query({
+    // The server-side statement_timeout only fires if the server is actually
+    // processing the query. If the control-connection node is hung at the TCP
+    // layer (unresponsive kernel, network partition, zombie), no bytes come
+    // back and the query sits waiting for TCP keepalive/RST -- ~58s on default
+    // Linux settings. During that wait the connect() lock is held, so every
+    // concurrent client.connect() blocks and connectionTimeoutMillis is
+    // ignored because _connect() is never reached. Guard with a client-side
+    // race so a wedged control node is detected quickly and we rebuild.
+    // See DB-27713. The timeout is read fresh on each call so tests can tune
+    // it via Client.controlQueryTimeoutMillis.
+    const controlQueryTimeoutMs = Client.controlQueryTimeoutMillis
+    const queryYbServers = (client) => {
+      const query = client.query({
         text: YB_SERVERS_QUERY,
-        statement_timeout: 10000, // Timeout after 10 seconds
+        statement_timeout: controlQueryTimeoutMs,
       })
+      let timerId
+      const timeout = new Promise((_, reject) => {
+        timerId = setTimeout(() => {
+          try {
+            // Tear the control client's socket so the pending query settles
+            // and no state is left hanging off it.
+            if (client.connection && client.connection.stream) {
+              client.connection.stream.destroy(new Error('yb_servers() control query timed out'))
+            }
+          } catch (e) {
+            // best-effort
+          }
+          reject(new Error('yb_servers() control query timed out after ' + controlQueryTimeoutMs + 'ms'))
+        }, controlQueryTimeoutMs)
+        if (timerId.unref) timerId.unref()
+      })
+      return Promise.race([query, timeout]).finally(() => clearTimeout(timerId))
+    }
     try {
       return await queryYbServers(Client.controlClient)
     } catch (err) {
@@ -604,6 +637,8 @@ class Client extends EventEmitter {
       // if getConnection() cannot reach any node it rejects, and we propagate
       // that error to the caller rather than swallowing it.
       logger.silly("Control connection query failed (" + err.message + "). Recreating control connection.")
+      // Drop the wedged control client so a stale reference can't be reused.
+      Client.controlClient = undefined
       Client.controlClient = await this.getConnection()
       return await queryYbServers(Client.controlClient)
     }
