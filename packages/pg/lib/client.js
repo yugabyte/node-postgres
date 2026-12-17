@@ -335,13 +335,12 @@ class Client extends EventEmitter {
     }
     this._connecting = true
 
-    this.connectionTimeoutHandle
-    if (this._connectionTimeoutMillis > 0) {
-      this.connectionTimeoutHandle = setTimeout(() => {
-        con._ending = true
-        con.stream.destroy(new Error('timeout expired'))
-      }, this._connectionTimeoutMillis)
-    }
+    // Host selection must happen BEFORE arming the connect timer. getLeastLoadedServer()
+    // throws 'Could not find a least loaded server.' synchronously when no eligible host
+    // is available; if the timer were already armed we would unwind out of _connect
+    // leaving it live, _attachListeners() would never run on `con`, and when the timer
+    // later fired its con.stream.destroy(new Error('timeout expired')) would emit an
+    // unlistened 'error' and crash the process. See DB-27730.
     if (this.connectionParameters.loadBalance !== 'false') {
       if (Client.connectionMap.size && (Client.hostServerInfoPrimary.size || Client.hostServerInfoRR.size)) {
         this.host = this.getLeastLoadedServer(Client.connectionMap)
@@ -370,10 +369,32 @@ class Client extends EventEmitter {
       this.host = serverInfo.public_ip
       logger.silly("Using public ips, host " + this.host)
     }
-    if (this.host && this.host.indexOf('/') === 0) {
-      con.connect(this.host + '/.s.PGSQL.' + this.port)
-    } else {
-      con.connect(this.port, this.host)
+
+    try {
+      if (this._connectionTimeoutMillis > 0) {
+        this.connectionTimeoutHandle = setTimeout(() => {
+          con._ending = true
+          con.stream.destroy(new Error('timeout expired'))
+        }, this._connectionTimeoutMillis)
+      }
+
+      if (this.host && this.host.indexOf('/') === 0) {
+        con.connect(this.host + '/.s.PGSQL.' + this.port)
+      } else {
+        con.connect(this.port, this.host)
+      }
+    } catch (err) {
+      // Defensive: if con.connect() throws synchronously (e.g. bad host/port),
+      // clear the timer and surface the error through the connect callback so
+      // we never leave an armed timer pointing at a half-initialized Connection.
+      clearTimeout(this.connectionTimeoutHandle)
+      this._connectionError = true
+      if (this._connectionCallback) {
+        const cb = this._connectionCallback
+        this._connectionCallback = null
+        return cb(err)
+      }
+      throw err
     }
 
     // once connection is established send startup message
